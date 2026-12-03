@@ -228,7 +228,7 @@ Windows 资源管理器的右键菜单（上游 MSI 注册的三组 shell verb�
 ```bash
 gh run list --repo awpde/pdfcraft-zh --limit 10        # 最近构建有没有红的
 gh release list --repo awpde/pdfcraft-zh --limit 5   # 最新包到哪个版本了
-python tools/regen-cjk-patch.py --check-ref <最新tag> # 补丁是否还适用
+python tools/regen-patch.py <最新tag> --src <上游源码目录> --out $TEMP/x.patch  # 补丁是否还适用（自带 apply --check）
 ```
 
 > 上面的 `gh` 路径见 §5。工具都在 `tools/`，用法见维护指南。
@@ -303,8 +303,8 @@ CI 里有一步会检查 `draw.rs` 里有没有 `zh-hans build patch` 字样，�
 |---|---|
 | 上游发了新版，构建挂在「应用「新增中文文字」修复补丁」 | 按 `docs/维护指南.md` §6.1 用新 tag 的源码重生成 `overrides/cjk.patch`（**注意工具已不兼容 v0.15+**，按文档的手工步骤做） |
 | 构建失败要定位是补丁还是上游问题 | 看失败步骤名：补丁步骤 = 补丁问题；「编译并打包」= 上游自检/打包问题，见 `docs/维护指南.md` §6 |
-| 要重新生成补丁 | `python tools/regen-cjk-patch.py <tag>` → 看自检输出 → `--push` → 手动触发一次构建验证 |
-| 改补丁脚本 | 改完**必须**跑 `python tools/verify_regen.py <tag>`，确认脚本仍忠实复现现有补丁 |
+| 要重新生成补丁 | `python tools/regen-patch.py <tag> --src <上游源码目录> --out overrides/cjk.patch`（自带 `git apply --check`）→ 推上去 → 手动触发一次构建验证，**`upstream_ref` 要填 tag，不要用默认的 `main`**（v0.23.x 起 main 与 release 分支结构不同，用 main 验会红） |
+| 改补丁脚本 | 改完用 `python tools/regen-patch.py <tag> --src <上游源码目录> --out $TEMP/x.patch` 跑一遍：14 处锚点全 OK 且 `apply --check` 通过才算对。`tools/verify_regen.py` 跟 `regen-cjk-patch.py` 是 v0.15 之前的老工具，已跑不了 |
 | 用户报图标不对 | 先读 `docs/icons/README.md`。**软件有三处图标来源、要维护四个文件**，窗口 PNG 最容易漏 |
 | 想知道包里的译文/字体对不对 | 靠构建日志的自检行，不要靠猜 |
 
