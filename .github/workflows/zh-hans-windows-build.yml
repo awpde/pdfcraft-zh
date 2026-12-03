@@ -281,7 +281,11 @@ jobs:
       # regen 脚本按内容匹配改锚点，任何一处对不上就整体失败并逐条列出原因 ——
       # 绝不产出「半个补丁」（半个补丁可能编译通过但行为不对，那比构建失败危险得多）。
       # cursor 补丁改自上游 PR #6173（白底页面上 I-beam/十字不可见，#3935/#5738），
-      # 上游合并 #6173 后整个摘除。
+      # 上游合并 #6173 后整个摘除；上游 v0.23.0 的画布重构删掉了它的目标文件
+      # crates/ui-egui/src/canvas/page_cursor.rs（光标解析搬进外部 craft-libs），
+      # 所以这一步现在按「目标文件是否存在」决定打不打软光标补丁：不存在就只打中文补丁并
+      # 给出 notice。**软光标失效不等于可以静默通过** —— notice 会写在构建日志里，
+      # 要重新实现请见 docs/维护指南.md §8.6。
       - name: 应用「新增中文文字」与「软光标」修复补丁
         shell: bash
         env:
@@ -298,15 +302,35 @@ jobs:
           test -f "$cjk_patch" || { echo "::error::本仓库缺少 $cjk_patch"; exit 1; }
           test -f "$cursor_patch" || { echo "::error::本仓库缺少 $cursor_patch"; exit 1; }
 
+          # 软光标补丁只在上游还有这个文件时才打。
+          # 上游 v0.23.0 的画布重构把光标解析搬进了外部 craft-libs 并删掉了 page_cursor.rs ——
+          # 那时补丁没有目标文件可改，就跳过它（给出 notice），而不是让整步失败：
+          # 中文输入修复是必须的，软光标是附加项，一个消失的文件不该把构建拖下水。
+          soft=0
+          if [ -f "src/crates/ui-egui/src/canvas/page_cursor.rs" ]; then
+            soft=1
+          else
+            echo "::notice::上游 $UPSTREAM_REF 已没有 crates/ui-egui/src/canvas/page_cursor.rs（v0.23.0 起画布重构搬走了光标解析），本次跳过软光标补丁，只打中文输入修复补丁"
+          fi
+
           applied=0
-          if git -C src apply --check --ignore-whitespace "$cjk_patch" \
-             && git -C src apply --check --ignore-whitespace "$cursor_patch"; then
+          ok=0
+          if git -C src apply --check --ignore-whitespace "$cjk_patch"; then
+            if [ "$soft" = "0" ] || git -C src apply --check --ignore-whitespace "$cursor_patch"; then
+              ok=1
+            fi
+          fi
+          if [ "$ok" = "1" ]; then
             git -C src apply --ignore-whitespace "$cjk_patch"
-            git -C src apply --ignore-whitespace "$cursor_patch"
             cp "$cjk_patch" "$applied_patch"
-            cp "$cursor_patch" "$applied_cursor"
+            if [ "$soft" = "1" ]; then
+              git -C src apply --ignore-whitespace "$cursor_patch"
+              cp "$cursor_patch" "$applied_cursor"
+              echo "✅ 已应用仓库里的两个补丁（中文输入修复 + 高对比软光标）"
+            else
+              echo "✅ 已应用仓库里的补丁（中文输入修复）"
+            fi
             applied=1
-            echo "✅ 已应用仓库里的两个补丁（中文输入修复 + 高对比软光标）"
           else
             echo "::warning::仓库里的补丁对不上当前上游源码（上游可能改过相关文件），尝试自动重新生成"
             regen="$RUNNER_TEMP/patchregen"
@@ -316,15 +340,25 @@ jobs:
             # --src src：直接用已 checkout 的上游源码作基线，不重新下载（省 API 配额）
             if python "$regen/regen-patch.py" "$UPSTREAM_REF" --src src \
                  --out "$regen/cjk.patch" --no-verify; then
-              if git -C src apply --check --ignore-whitespace "$regen/cjk.patch" \
-                 && git -C src apply --check --ignore-whitespace "$regen/cursor.patch"; then
+              okr=0
+              if git -C src apply --check --ignore-whitespace "$regen/cjk.patch"; then
+                if [ "$soft" = "0" ] || { [ -f "$regen/cursor.patch" ] && git -C src apply --check --ignore-whitespace "$regen/cursor.patch"; }; then
+                  okr=1
+                fi
+              fi
+              if [ "$okr" = "1" ]; then
                 git -C src apply --ignore-whitespace "$regen/cjk.patch"
-                git -C src apply --ignore-whitespace "$regen/cursor.patch"
                 cp "$regen/cjk.patch" "$applied_patch"
-                cp "$regen/cursor.patch" "$applied_cursor"
                 applied=1
-                echo "✅ 已针对上游 $UPSTREAM_REF 自动重新生成并应用两个补丁"
-                echo "::notice::本次用的补丁是自动重生成的（仓库里的 overrides/cjk.patch 与 cursor.patch 已过期），请更新回仓库"
+                if [ "$soft" = "1" ] && [ -f "$regen/cursor.patch" ]; then
+                  git -C src apply --ignore-whitespace "$regen/cursor.patch"
+                  cp "$regen/cursor.patch" "$applied_cursor"
+                  echo "✅ 已针对上游 $UPSTREAM_REF 自动重新生成并应用两个补丁"
+                  echo "::notice::本次用的补丁是自动重生成的（仓库里的 overrides/cjk.patch 与 cursor.patch 已过期），请更新回仓库"
+                else
+                  echo "✅ 已针对上游 $UPSTREAM_REF 自动重新生成并应用中文输入修复补丁"
+                  echo "::notice::本次用的补丁是自动重生成的（仓库里的 overrides/cjk.patch 已过期），请更新回仓库"
+                fi
               else
                 echo "::error::自动生成的补丁仍无法应用到上游源码"
               fi
@@ -351,12 +385,16 @@ jobs:
           grep -q "zh-hans build patch" src/crates/edit/src/added/draw.rs \
             && echo "   已确认源文件带修改声明（Apache-2.0 §4(b)）" \
             || { echo "::error::补丁里没有修改声明"; exit 1; }
-          grep -q "fn paint_soft_cursor" src/crates/ui-egui/src/canvas/page_cursor.rs \
-            && echo "   已确认软光标就位（白底可见的高对比 I-beam/十字）" \
-            || { echo "::error::软光标补丁应用后未找到 paint_soft_cursor"; exit 1; }
-          grep -q "PDFCRAFT_SOFT_CURSOR" src/crates/ui-egui/src/canvas/page_cursor.rs \
-            && echo "   已确认软光标可通过 PDFCRAFT_SOFT_CURSOR=0 关闭" \
-            || { echo "::error::软光标补丁缺少关闭开关"; exit 1; }
+          if [ "$soft" = "1" ]; then
+            grep -q "fn paint_soft_cursor" src/crates/ui-egui/src/canvas/page_cursor.rs \
+              && echo "   已确认软光标就位（白底可见的高对比 I-beam/十字）" \
+              || { echo "::error::软光标补丁应用后未找到 paint_soft_cursor"; exit 1; }
+            grep -q "PDFCRAFT_SOFT_CURSOR" src/crates/ui-egui/src/canvas/page_cursor.rs \
+              && echo "   已确认软光标可通过 PDFCRAFT_SOFT_CURSOR=0 关闭" \
+              || { echo "::error::软光标补丁缺少关闭开关"; exit 1; }
+          else
+            echo "   软光标补丁已跳过（上游没有 page_cursor.rs，见 docs/维护指南.md §8.6）"
+          fi
 
       - name: 汉化系统右键菜单并换用文档图标
         shell: bash
@@ -801,6 +839,23 @@ jobs:
             echo "  随附 cursor.patch（本次构建实际使用的高对比软光标补丁）"
           fi
 
+          # 声明必须与事实一致：软光标补丁这次到底打没打，决定清单里有没有 page_cursor.rs。
+          cursor_cn=""
+          cursor_en=""
+          if [ -f "$RUNNER_TEMP/cursor-applied.patch" ]; then
+            cursor_cn='            crates/ui-egui/src/canvas/page_cursor.rs
+                新增高对比软光标：白底页面上文本（I-beam）与十字光标由应用自绘
+                "白晕黑线"（部分 Windows 显卡驱动的硬件光标层不画对比度轮廓，导致
+                白色 I-beam 在白纸上不可见，上游 #3935/#5738）。默认启用，
+                设环境变量 PDFCRAFT_SOFT_CURSOR=0 可退回系统光标。'
+            cursor_en='            crates/ui-egui/src/canvas/page_cursor.rs
+                adds a high-contrast soft cursor: over a white page the text (I-beam) and crosshair
+                cursors are drawn by the app ("black line, white halo") -- on some Windows drivers
+                the hardware cursor layer draws no contrast outline, so the white I-beam vanishes
+                on white pages (upstream #3935/#5738). On by default; set PDFCRAFT_SOFT_CURSOR=0
+                to fall back to the system cursors.'
+          fi
+
           cat > "$dir/UNOFFICIAL-BUILD-zh-CN.txt" <<NOTICE_EOF
           这是基于 PdfCraft 的【非官方】简体中文构建，不是官方发布。
 
@@ -829,11 +884,7 @@ jobs:
             apps/pdfcraft/src/main.rs
                 set_startup_update_check(true) → false：启动时不再联网查新版本
                 （只有用户主动点「帮助 → 检查更新」才会联网）。
-            crates/ui-egui/src/canvas/page_cursor.rs
-                新增高对比软光标：白底页面上文本（I-beam）与十字光标由应用自绘
-                "白晕黑线"（部分 Windows 显卡驱动的硬件光标层不画对比度轮廓，导致
-                白色 I-beam 在白纸上不可见，上游 #3935/#5738）。默认启用，
-                设环境变量 PDFCRAFT_SOFT_CURSOR=0 可退回系统光标。
+          ${cursor_cn}
 
           修改的构建配置（不含源码）：
             1) 界面简体中文字体改为随包嵌入 HarmonyOS Sans SC；该字体在字体清单中的
@@ -877,12 +928,7 @@ jobs:
             apps/pdfcraft/src/main.rs
                 set_startup_update_check(true) -> false: the app no longer queries the network
                 for a new release on startup (only when the user asks for it).
-            crates/ui-egui/src/canvas/page_cursor.rs
-                adds a high-contrast soft cursor: over a white page the text (I-beam) and crosshair
-                cursors are drawn by the app ("black line, white halo") -- on some Windows drivers
-                the hardware cursor layer draws no contrast outline, so the white I-beam vanishes
-                on white pages (upstream #3935/#5738). On by default; set PDFCRAFT_SOFT_CURSOR=0
-                to fall back to the system cursors.
+          ${cursor_en}
 
           Build-configuration changes (no source changes):
             1) The Simplified-Chinese UI font is embedded as HarmonyOS Sans SC, declared with
@@ -971,7 +1017,11 @@ jobs:
             echo "| \`NOTICE.txt\` | 上游版权声明、商标说明与第三方组件许可清单 |"
             echo "| \`UNOFFICIAL-BUILD-zh-CN.txt\` | 本构建的改动说明（非官方声明）|"
             echo "| \`cjk.patch\` | 中文输入修复补丁（可与上游源码比对）|"
-            echo "| \`cursor.patch\` | 高对比软光标补丁（白底页面上的 I-beam/十字可见性）|"
+            # 软光标补丁只在上游还有 page_cursor.rs 时才有：没有就不列出，免得页面上写着
+            # 一个包里根本没有的文件。
+            if [ -f "$RUNNER_TEMP/cursor-applied.patch" ]; then
+              echo "| \`cursor.patch\` | 高对比软光标补丁（白底页面上的 I-beam/十字可见性）|"
+            fi
             echo ""
             echo "便携版 zip 内同时含 \`LICENSE-MIT\`、\`LICENSE-APACHE\`、\`README.md\` 及字体许可文件。"
             echo ""

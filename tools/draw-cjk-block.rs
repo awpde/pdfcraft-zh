@@ -10,8 +10,8 @@ fn draw_cjk(doc: &mut Document, t: &AddedText, fonts: &mut Dict, out: &mut Vec<u
     use crate::text::fallback::{MAX_TYPE3_GLYPHS, type3_encode, type3_font};
     let fallback = type3_font(doc, fonts, &t.text, t.family, t.bold, MAX_TYPE3_GLYPHS)?;
     let r = text_rect(t);
-    let [cr, cg, cb] = t.color.map(|v| v.clamp(0.0, 1.0));
-    out.extend(format!("BT {} {} {} rg\n", n(cr), n(cg), n(cb)).bytes());
+    // Painted like standard-font text: the item's gray or CMYK ink when it has one, else its RGB.
+    out.extend(format!("BT {}\n", t.fill_op()).bytes());
     if t.char_spacing != 0.0 {
         out.extend(format!("{} Tc\n", n(t.char_spacing)).bytes());
     }
@@ -44,4 +44,4 @@ fn draw_cjk(doc: &mut Document, t: &AddedText, fonts: &mut Dict, out: &mut Vec<u
     Ok(())
 }
 
-pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<(Vec<u8>, Dict), EditError> {
+pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<DrawnItem, EditError> {

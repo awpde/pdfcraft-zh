@@ -107,6 +107,20 @@ I-beam/十字不可见的修复，上游 #3935/#5738。**上游合并 #6173 后�
 workflow 的补丁步骤也是两者统一处理：任一打不上 → 一起自动重生成 → 一起应用；
 软光标的背景与维护要点见 `docs/维护指南.md` §8.6。
 
+> ★ **2026-12-02 起：软光标补丁按「目标文件是否存在」自动跳过**。上游 **v0.23.0** 把画布层
+> 重写了（`pdf-canvas-w9`）：`crates/ui-egui/src/canvas/page_cursor.rs` **被删除**，
+> 光标解析搬进了外部依赖 `storytold/craft-libs`，`PageCursor` / `ctx.set_cursor_icon`
+> 都不在应用层了。于是：
+>
+> - `regen-patch.py` 在源码里没有 page_cursor.rs 时**只生成 cjk.patch**（打一条 `::notice::`），
+>   不再让一个已经消失的文件把整条重生成（和整次构建）拖挂 —— 12-01、12-02 两次定时构建
+>   就是这么挂的；
+> - workflow 只在 `src/crates/ui-egui/src/canvas/page_cursor.rs` 存在时才打软光标补丁、
+>   才做那两道 grep 校验、才把 `cursor.patch` 塞进 release；改动声明里的 page_cursor.rs 段落
+>   与 release 说明里的 cursor.patch 那一行同样跟着条件走（**声明必须与事实一致**）。
+> - 结果：**v0.23.x 的包里暂时没有软光标修复**，日志里会有那条 notice。要恢复，得在新架构上
+>   重新找一个挂钩点（软光标只在应用层自绘才行，见 §8.6）。
+
 **自动重生成的安全边界**（很重要）：
 
 - 脚本按**内容匹配**改 14 处锚点，任何一处找不到或出现多次 → **整体失败并逐条列出原因**，

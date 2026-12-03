@@ -211,18 +211,38 @@ def main():
     tmp = os.path.join(W, 'pg_' + ref.replace('.', '_') + '_' + str(os.getpid()))
     if os.path.isdir(tmp):
         subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', tmp], capture_output=True)  # git objects 只读，走 cmd
+    # 软光标补丁的目标文件在上游 v0.23.0 的 canvas 重构（page_cursor.rs 被删，光标解析搬进
+    # 外部 craft-libs）后不存在了。这时**只跳过 cursor 补丁**，cjk 补丁照旧生成 ——
+    # 否则一个已经消失的文件会把整条重生成（以及整次构建）连累挂掉。
+    cursor_available = True
+    files = []
     for rel in FILES:
         dst = os.path.join(tmp, rel.replace('/', os.sep))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if src_base:
             s = os.path.join(src_base, rel.replace('/', os.sep))
             if not os.path.isfile(s):
+                if rel == CURSOR_FILE:
+                    cursor_available = False
+                    print(f'  [跳过] {rel} 不存在于 {src_base}（上游已删/搬走该文件）')
+                    continue
                 raise RuntimeError(f'--src 目录里没有 {rel}（{s}）')
             data = open(s, 'rb').read()
         else:
-            data = fetch(rel, ref)
+            try:
+                data = fetch(rel, ref)
+            except Exception:
+                if rel == CURSOR_FILE:
+                    cursor_available = False
+                    print(f'  [跳过] {rel} 在 {ref} 里不存在（上游已删/搬走该文件）')
+                    continue
+                raise
         open(dst, 'wb').write(data)
+        files.append(rel)
         print(f'  {rel}  {len(data)} 字节')
+    if not cursor_available:
+        print('::notice::上游已没有 crates/ui-egui/src/canvas/page_cursor.rs，'
+              '本次只生成 cjk.patch，软光标补丁跳过（见 docs/维护指南.md §8.6）')
 
     os.chdir(tmp)
     subprocess.run(['git', 'init', '-q'], check=True)
@@ -277,16 +297,19 @@ def main():
             '    pub(super) spacing: Option<f64>,', '    pub(crate) spacing: Option<f64>,',
             'Type3Run::spacing 可见性')
     # 3) layout.rs（若上游没变，这两处替换会报「锚点未找到」→ 说明 layout.rs 变了，要重新设计）
+    #    锚点带上它上方两行 doc 注释：只锚签名会把这两行留在 is_cjk 头上（生成一份说错的 doc）。
+    #    上游若又改这两行注释，锚点会报「未找到」→ 人工看一眼、更新注释文本即可（不会产出错补丁）。
     replace('crates/edit/src/added/layout.rs',
-            '''/// The first character of `t` that would be drawn as `?`: outside WinAnsiEncoding and not drawn
-''',
+            '''/// The first character of `t` that neither WinAnsiEncoding nor the available script faces can draw.
+/// Page-content tools refuse such text and the Add-text editor keeps the draft open.
+pub fn first_undrawable(t: &AddedText) -> Option<char> {''',
             '''// zh-hans build patch (awpde/pdfcraft-zh): the CJK branch below judges a character by the
 // same rule the fallback uses to pick a face, so Chinese text is no longer refused as
 // undrawable. See UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
 //
 // The characters the craft-fonts fallback faces draw: kana, CJK ideographs and their compatibility
-/// and full-width forms. The Japanese document faces cover them, and so does a Simplified Chinese
-/// face that declares `Jpan`, so text in them is drawn and must not be refused.
+// and full-width forms. The Japanese document faces cover them, and so does a Simplified Chinese
+// face that declares `Jpan`, so text in them is drawn and must not be refused.
 pub(super) fn is_cjk(c: char) -> bool {
     matches!(u32::from(c), 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
 }
@@ -299,8 +322,10 @@ fn cjk_has(c: char) -> bool {
         .any(|face| pdfcraft_fonts::japanese_glyph_from(face, c).is_ok())
 }
 
-/// The first character of `t` that would be drawn as `?`: outside WinAnsiEncoding and not drawn
-''', 'layout.rs 加 is_cjk / cjk_has')
+/// The first character of `t` that neither WinAnsiEncoding nor the available script faces can draw.
+/// Page-content tools refuse such text and the Add-text editor keeps the draft open.
+pub fn first_undrawable(t: &AddedText) -> Option<char> {''',
+            'layout.rs 加 is_cjk / cjk_has')
     replace('crates/edit/src/added/layout.rs',
             '''    if !shaped_by_a_face(t) {
         // Drawn line by line in the item's standard font (`\\n` splits lines). Without the face
@@ -321,17 +346,18 @@ fn cjk_has(c: char) -> bool {
     }''',
             'layout.rs first_undrawable 加 CJK 分支')
     # 4) draw.rs
+    # v0.23.0 的 shaped-text 管线把 Inter 拉丁回退并进了这一行；锚点必须跟着上游的 import 走。
     replace('crates/edit/src/added/draw.rs',
-            '    Piece, arabic_error, hebrew_error, is_arabic, is_hebrew, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,',
+            '    Piece, arabic_error, hebrew_error, is_arabic, is_hebrew, is_inter, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,',
             '    // zh-hans build patch (awpde/pdfcraft-zh): `is_cjk` is added by this build;\n'
             '    // see UNOFFICIAL-BUILD-zh-CN.txt in the release assets.\n'
-            '    Piece, arabic_error, hebrew_error, is_arabic, is_cjk, is_hebrew, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error,\n'
-            '    wrapped,',
+            '    Piece, arabic_error, hebrew_error, is_arabic, is_cjk, is_hebrew, is_inter, is_thai, latin_width, norm, shaped_layout, text_rect,\n'
+            '    thai_error, wrapped,',
             'draw.rs import 加 is_cjk')
     DRAW_CJK = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'draw-cjk-block.rs'),
                      encoding='utf-8').read()
     replace('crates/edit/src/added/draw.rs',
-            'pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<(Vec<u8>, Dict), EditError> {',
+            'pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<DrawnItem, EditError> {',
             DRAW_CJK,
             'draw.rs 加 draw_cjk 函数')
     replace('crates/edit/src/added/draw.rs',
@@ -344,26 +370,26 @@ fn cjk_has(c: char) -> bool {
                 draw_cjk(doc, t, &mut fonts, &mut out)?;
                 res.set(b"Font".to_vec(), Object::Dict(fonts));
                 out.extend_from_slice(b"Q\\n");
-                return Ok((out, res));
+                return Ok(DrawnItem { stream: out, resources: res, custom_rect: None });
             }
             res.set(b"Font".to_vec(), Object::Dict(fonts));
             let r = text_rect(t);''',
             'draw.rs 加 CJK 分支')
-    # 5) main.rs
+    # 5) main.rs（v0.23.0 起锚点是 `!is_nightly()` —— 上游让 nightly 版本才做启动检查；
+    #    这里一律关掉，`is_nightly` 在同一个文件里还有别的用途，不会变成未使用）
     replace('apps/pdfcraft/src/main.rs',
-            '        app.set_startup_update_check(true);',
-            '''        // zh-hans build patch (awpde/pdfcraft-zh): changed from true to false. See
-        // UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
-        //
-        // This build never reaches the network on its own: the update check runs only when the
-        // user asks for it (Help > Check for updates). Otherwise starting the app would query
-        // GitHub for a newer release, which a local-only PDF editor has no reason to do.
+            '        app.set_startup_update_check(!is_nightly());',
+            '''        // zh-hans build patch (awpde/pdfcraft-zh): upstream lets nightly builds check on
+        // startup (true unless nightly). This build never reaches the network on its own: the
+        // check runs only when the user asks for it (Help > Check for updates), so it is false
+        // on every channel. See UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
         app.set_startup_update_check(false);''',
             'main.rs 关掉启动时的更新检查')
     # 6) page_cursor.rs：高对比软光标（PR #6173 的单文件变体，默认启用、PDFCRAFT_SOFT_CURSOR=0
     #    可关）。单文件单锚点；指针在 resolve 内部自取，签名不变，上游 tests 不受影响。
-    replace('crates/ui-egui/src/canvas/page_cursor.rs', CURSOR_OLD, CURSOR_NEW,
-            'page_cursor.rs 软光标')
+    if cursor_available:
+        replace('crates/ui-egui/src/canvas/page_cursor.rs', CURSOR_OLD, CURSOR_NEW,
+                'page_cursor.rs 软光标')
 
     if errors:
         print('\n'.join(errors))
@@ -378,13 +404,18 @@ fn cjk_has(c: char) -> bool {
         f.write(patch)
     print(f'\n补丁: {out}  {len(patch)} 字节, {patch.count(chr(10) + "@@")} hunk, CR={patch.count(chr(13))}')
 
-    rc = subprocess.run(['git', '-c', 'core.autocrlf=false', 'diff', 'HEAD', '--', CURSOR_FILE],
-                        cwd=tmp, capture_output=True)
-    patch_c = rc.stdout.decode('utf-8')
     out_c = os.path.join(os.path.dirname(out), 'cursor.patch')
-    with open(out_c, 'w', encoding='utf-8', newline='') as f:
-        f.write(patch_c)
-    print(f'补丁: {out_c}  {len(patch_c)} 字节, {patch_c.count(chr(10) + "@@")} hunk, CR={patch_c.count(chr(13))}')
+    if cursor_available:
+        rc = subprocess.run(['git', '-c', 'core.autocrlf=false', 'diff', 'HEAD', '--', CURSOR_FILE],
+                            cwd=tmp, capture_output=True)
+        patch_c = rc.stdout.decode('utf-8')
+        with open(out_c, 'w', encoding='utf-8', newline='') as f:
+            f.write(patch_c)
+        print(f'补丁: {out_c}  {len(patch_c)} 字节, {patch_c.count(chr(10) + "@@")} hunk, CR={patch_c.count(chr(13))}')
+    else:
+        # 不产出空的 cursor.patch：空补丁会让下游误以为「软光标还在」。
+        patch_c = None
+        print('cursor.patch: 跳过（上游已无目标文件）')
 
     if not do_verify:
         return 0
@@ -395,7 +426,7 @@ fn cjk_has(c: char) -> bool {
     v = os.path.join(W, 'verify_current_' + str(os.getpid()))
     if os.path.isdir(v):
         subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', v], capture_output=True)
-    for rel in FILES:
+    for rel in files:
         dst = os.path.join(v, rel.replace('/', os.sep))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if src_base:
@@ -413,10 +444,13 @@ fn cjk_has(c: char) -> bool {
                         capture_output=True, text=True)
     print('cjk apply --check:', '通过' if r2.returncode == 0 else '失败\n' + r2.stderr[:600])
     ok = ok and r2.returncode == 0
-    rc2 = subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', out_c],
-                         capture_output=True, text=True)
-    print('cursor apply --check:', '通过' if rc2.returncode == 0 else '失败\n' + rc2.stderr[:600])
-    ok = ok and rc2.returncode == 0
+    if cursor_available:
+        rc2 = subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', out_c],
+                             capture_output=True, text=True)
+        print('cursor apply --check:', '通过' if rc2.returncode == 0 else '失败\n' + rc2.stderr[:600])
+        ok = ok and rc2.returncode == 0
+    else:
+        print('cursor apply --check: 跳过（没有 cursor.patch）')
     return 0 if ok else 1
 
 

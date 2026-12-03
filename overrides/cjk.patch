@@ -1,37 +1,35 @@
 diff --git a/apps/pdfcraft/src/main.rs b/apps/pdfcraft/src/main.rs
-index 797e14e..64cb2d7 100644
+index 24becc3..3088bc8 100644
 --- a/apps/pdfcraft/src/main.rs
 +++ b/apps/pdfcraft/src/main.rs
-@@ -473,7 +473,13 @@ fn app_creator<'a>(
-             }
-             app.motion.source = Some(motion::source());
+@@ -717,7 +717,11 @@ fn app_creator<'a>(
+             }));
+             set_taskbar_icon(window);
          }
--        app.set_startup_update_check(true);
-+        // zh-hans build patch (awpde/pdfcraft-zh): changed from true to false. See
-+        // UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
-+        //
-+        // This build never reaches the network on its own: the update check runs only when the
-+        // user asks for it (Help > Check for updates). Otherwise starting the app would query
-+        // GitHub for a newer release, which a local-only PDF editor has no reason to do.
+-        app.set_startup_update_check(!is_nightly());
++        // zh-hans build patch (awpde/pdfcraft-zh): upstream lets nightly builds check on
++        // startup (true unless nightly). This build never reaches the network on its own: the
++        // check runs only when the user asks for it (Help > Check for updates), so it is false
++        // on every channel. See UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
 +        app.set_startup_update_check(false);
          app.printer_source = Some(pdfcraft_ui_egui::system_printers());
          app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
          app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
 diff --git a/crates/edit/src/added/draw.rs b/crates/edit/src/added/draw.rs
-index 8e0ec75..ffb7dda 100644
+index e9d87a7..d5c15c1 100644
 --- a/crates/edit/src/added/draw.rs
 +++ b/crates/edit/src/added/draw.rs
 @@ -1,5 +1,8 @@
  use super::layout::{
--    Piece, arabic_error, hebrew_error, is_arabic, is_hebrew, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,
+-    Piece, arabic_error, hebrew_error, is_arabic, is_hebrew, is_inter, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,
 +    // zh-hans build patch (awpde/pdfcraft-zh): `is_cjk` is added by this build;
 +    // see UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
-+    Piece, arabic_error, hebrew_error, is_arabic, is_cjk, is_hebrew, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error,
-+    wrapped,
++    Piece, arabic_error, hebrew_error, is_arabic, is_cjk, is_hebrew, is_inter, is_thai, latin_width, norm, shaped_layout, text_rect,
++    thai_error, wrapped,
  };
  use super::types::{AddedText, Align, Family, Ink};
  use super::{
-@@ -107,7 +110,54 @@ pub(super) fn draw_laid_shaped(
+@@ -193,7 +196,54 @@ pub(super) struct DrawnItem {
  /// page's font names. `existing`: the item is being replaced, so a build without the Arabic or
  /// Hebrew face keeps drawing that text as `?`, as before it was supported, rather than refusing to
  /// move it.
@@ -47,8 +45,8 @@ index 8e0ec75..ffb7dda 100644
 +    use crate::text::fallback::{MAX_TYPE3_GLYPHS, type3_encode, type3_font};
 +    let fallback = type3_font(doc, fonts, &t.text, t.family, t.bold, MAX_TYPE3_GLYPHS)?;
 +    let r = text_rect(t);
-+    let [cr, cg, cb] = t.color.map(|v| v.clamp(0.0, 1.0));
-+    out.extend(format!("BT {} {} {} rg\n", n(cr), n(cg), n(cb)).bytes());
++    // Painted like standard-font text: the item's gray or CMYK ink when it has one, else its RGB.
++    out.extend(format!("BT {}\n", t.fill_op()).bytes());
 +    if t.char_spacing != 0.0 {
 +        out.extend(format!("{} Tc\n", n(t.char_spacing)).bytes());
 +    }
@@ -81,14 +79,14 @@ index 8e0ec75..ffb7dda 100644
 +    Ok(())
 +}
 +
- pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<(Vec<u8>, Dict), EditError> {
+ pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing: bool) -> Result<DrawnItem, EditError> {
 +
      let mut res = Dict::new();
      let mut out = format!(
          "q {} {} {} {} {} {} cm\n",
-@@ -142,6 +192,15 @@ pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict
+@@ -293,6 +343,15 @@ pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict
                  out.extend_from_slice(b"Q\n");
-                 return Ok((out, res));
+                 return Ok(DrawnItem { stream: out, resources: res, custom_rect: None });
              }
 +            // CJK (Chinese/Japanese/Korean) text: drawn with a Type 3 fallback font, the same
 +            // mechanism the "replace text" path uses. Without this the standard font would write
@@ -97,17 +95,17 @@ index 8e0ec75..ffb7dda 100644
 +                draw_cjk(doc, t, &mut fonts, &mut out)?;
 +                res.set(b"Font".to_vec(), Object::Dict(fonts));
 +                out.extend_from_slice(b"Q\n");
-+                return Ok((out, res));
++                return Ok(DrawnItem { stream: out, resources: res, custom_rect: None });
 +            }
              res.set(b"Font".to_vec(), Object::Dict(fonts));
              let r = text_rect(t);
              out.extend(format!("BT /{name} {} Tf {}\n", n(t.size), t.fill_op()).bytes());
 diff --git a/crates/edit/src/added/layout.rs b/crates/edit/src/added/layout.rs
-index a6a5522..14c4138 100644
+index a0a8027..233a587 100644
 --- a/crates/edit/src/added/layout.rs
 +++ b/crates/edit/src/added/layout.rs
-@@ -189,6 +189,25 @@ pub(super) fn is_hebrew(c: char) -> bool {
-     matches!(u32::from(c), 0x0591..=0x05F4 | 0xFB1D..=0xFB4F)
+@@ -196,6 +196,25 @@ pub(super) fn is_inter(c: char) -> bool {
+     !is_arabic(c) && !is_hebrew(c) && !is_thai(c) && !is_bidi_control(c) && !c.is_control() && pdfcraft_fonts::shaped_text::latin_fallback(c)
  }
  
 +// zh-hans build patch (awpde/pdfcraft-zh): the CJK branch below judges a character by the
@@ -115,8 +113,8 @@ index a6a5522..14c4138 100644
 +// undrawable. See UNOFFICIAL-BUILD-zh-CN.txt in the release assets.
 +//
 +// The characters the craft-fonts fallback faces draw: kana, CJK ideographs and their compatibility
-+/// and full-width forms. The Japanese document faces cover them, and so does a Simplified Chinese
-+/// face that declares `Jpan`, so text in them is drawn and must not be refused.
++// and full-width forms. The Japanese document faces cover them, and so does a Simplified Chinese
++// face that declares `Jpan`, so text in them is drawn and must not be refused.
 +pub(super) fn is_cjk(c: char) -> bool {
 +    matches!(u32::from(c), 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
 +}
@@ -129,10 +127,10 @@ index a6a5522..14c4138 100644
 +        .any(|face| pdfcraft_fonts::japanese_glyph_from(face, c).is_ok())
 +}
 +
- /// The first character of `t` that would be drawn as `?`: outside WinAnsiEncoding and not drawn
- /// with the craft-fonts Arabic (#125) or Hebrew (#128) face, or Arabic or Hebrew that the face can't
- /// draw (or that has no face to draw it). Page-content tools refuse such text; the Add-text editor
-@@ -207,6 +226,13 @@ pub fn first_undrawable(t: &AddedText) -> Option<char> {
+ /// The first character of `t` that neither WinAnsiEncoding nor the available script faces can draw.
+ /// Page-content tools refuse such text and the Add-text editor keeps the draft open.
+ pub fn first_undrawable(t: &AddedText) -> Option<char> {
+@@ -215,6 +234,13 @@ pub fn first_undrawable(t: &AddedText) -> Option<char> {
      {
          return Some(c);
      }
@@ -147,10 +145,10 @@ index a6a5522..14c4138 100644
          // Drawn line by line in the item's standard font (`\n` splits lines). Without the face
          // that is also how `draw` redraws an existing item, so it's checked that way.
 diff --git a/crates/edit/src/text.rs b/crates/edit/src/text.rs
-index eba8834..85fb557 100644
+index 01a736e..d73b198 100644
 --- a/crates/edit/src/text.rs
 +++ b/crates/edit/src/text.rs
-@@ -30,7 +30,10 @@ pub use session::TextSession;
+@@ -36,7 +36,10 @@ mod row_style;
  
  mod blocks;
  mod editor;
@@ -163,7 +161,7 @@ index eba8834..85fb557 100644
  mod interp;
  mod lines;
 diff --git a/crates/edit/src/text/fallback.rs b/crates/edit/src/text/fallback.rs
-index d186548..85b959d 100644
+index 15de220..079ea25 100644
 --- a/crates/edit/src/text/fallback.rs
 +++ b/crates/edit/src/text/fallback.rs
 @@ -12,10 +12,10 @@ pub(super) type Encoder = Box<dyn Fn(&str) -> Option<Vec<Type3Run>>>;
@@ -181,7 +179,7 @@ index d186548..85b959d 100644
  }
  
  /// A Unicode variation selector (U+FE00..U+FE0F): it picks a variant of the character before it
-@@ -215,7 +215,7 @@ pub(crate) struct Type3Fallback {
+@@ -232,7 +232,7 @@ pub(crate) struct Type3Fallback {
      /// face, `PCHe` for Hebrew text).
      pub(crate) names: Vec<String>,
      /// Every unique character with its advance (em), in order of first appearance.
@@ -190,7 +188,7 @@ index d186548..85b959d 100644
      /// Where each character is shown: the index of its font in `names`, and its code there.
      pub(crate) codes: HashMap<char, (usize, u8)>,
  }
-@@ -375,7 +375,11 @@ pub(crate) fn type3_faces(text: &str, family: crate::added::Family, bold: bool)
+@@ -396,7 +396,11 @@ pub(crate) fn type3_faces(text: &str, family: crate::added::Family, bold: bool)
      Ok((std::iter::once(hebrew).chain(japanese).chain(latin).collect(), true))
  }
  
@@ -203,7 +201,7 @@ index d186548..85b959d 100644
      doc: &mut Document,
      fonts_res: &mut Dict,
      text: &str,
-@@ -615,7 +619,7 @@ pub(crate) fn type3_font_dict(doc: &mut Document, glyphs: &[(char, Vec<u8>, f64)
+@@ -636,7 +640,7 @@ pub(crate) fn type3_font_dict(doc: &mut Document, glyphs: &[(char, Vec<u8>, f64)
  /// The runs that show `text` in the fallback: consecutive characters in one font form one run, so
  /// a font is switched only where the text moves to another font. A variation selector forms its
  /// own run, drawn at character spacing zero (see [`Type3Run`]). `None` if a character has no code.
